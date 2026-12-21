@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
@@ -264,6 +265,7 @@ def _raw_order_matches_service_date(
                 has_blocking_fulfillment = True
             continue
         if str(fulfillment.get("state", "")) in {"CANCELED", "FAILED"}:
+            has_blocking_fulfillment = True
             continue
         pickup_details = fulfillment.get("pickup_details")
         if not isinstance(pickup_details, Mapping):
@@ -809,6 +811,7 @@ def convert_square_orders(
                 continue
             state = str(fulfillment.get("state", ""))
             if state in {"CANCELED", "FAILED"}:
+                has_blocking_fulfillment = True
                 continue
             pickup_details = fulfillment.get("pickup_details")
             if not isinstance(pickup_details, Mapping):
@@ -858,6 +861,12 @@ def convert_square_orders(
 
             fulfillment_state = _optional_string(fulfillment.get("state"))
             note = _fulfillment_note(fulfillment) or order_note
+            metadata = fulfillment.get("metadata")
+            if is_pmoc_order and isinstance(metadata, Mapping):
+                if metadata.get("pm_review_v1") not in (None, "done"):
+                    note = "CHECK REFUND AND ITEMS BEFORE PREPARING. " + (note or "")
+                elif _portal_removals(raw_order):
+                    note = "Customer removed items. Prepare only the items shown. " + (note or "")
             # Square can return completed pickup records created by POS or other
             # workflows that have no recipient name. They are not useful on the
             # production board and otherwise appear as mysterious "Guest" orders.
@@ -975,6 +984,25 @@ def convert_square_order_items(
     )
 
 
+def _portal_removals(raw_order: Mapping[str, object]) -> set[str]:
+    """Private Square fulfillment metadata; never interpret buyer notes as commands."""
+    if not str(raw_order.get("reference_id", "")).startswith("PMOC-"):
+        return set()
+    pickups = _mapping_list(raw_order.get("fulfillments"))
+    if len(pickups) != 1 or pickups[0].get("type") != "PICKUP":
+        return set()
+    metadata = pickups[0].get("metadata")
+    if not isinstance(metadata, Mapping) or "pm_removed_v1" not in metadata:
+        return set()
+    try:
+        removed = json.loads(str(metadata["pm_removed_v1"]))
+    except ValueError:
+        return set()
+    if not isinstance(removed, list) or not all(isinstance(uid, str) and uid for uid in removed):
+        return set()
+    return set(removed)
+
+
 def _convert_line_items(
     raw_order: Mapping[str, object],
     fulfillment: Mapping[str, object] | None,
@@ -987,8 +1015,11 @@ def _convert_line_items(
         _fulfillment_line_item_uids(fulfillment) if fulfillment is not None else set()
     )
     items: list[Item] = []
+    removed = _portal_removals(raw_order)
     for line_item in _mapping_list(raw_order.get("line_items")):
         line_item_uid = _optional_string(line_item.get("uid"))
+        if line_item_uid in removed:
+            continue
         if applicable_uids and line_item_uid not in applicable_uids:
             continue
 
