@@ -159,6 +159,46 @@ def _catalog_index() -> dict[str, CatalogItemInfo]:
     }
 
 
+@pytest.mark.parametrize("state", ["CANCELED", "FAILED"])
+def test_closed_paid_pickup_cannot_reappear_as_walk_in(state):
+    order = _raw_square_orders()[0]
+    order.update(reference_id="PMOC-test", state="COMPLETED", closed_at="2026-07-31T18:00:00Z")
+    order["fulfillments"][0]["state"] = state
+    assert not _raw_order_matches_service_date(
+        order, service_date=SERVICE_DATE, timezone=ZoneInfo("America/New_York")
+    )
+    assert not convert_square_orders(
+        [order], service_date=SERVICE_DATE, timezone_name="America/New_York",
+        catalog_index=_catalog_index(), rules=ClassificationRules(),
+    )
+
+
+def test_portal_removal_filters_exact_line_not_customer_notes():
+    order = _raw_square_orders()[0]
+    order["reference_id"] = "PMOC-test"
+    pickup = order["fulfillments"][0]
+    pickup["pickup_details"]["note"] = 'pm_removed_v1=["line-plain"]'
+    def ticket():
+        return convert_square_orders(
+            [order], service_date=SERVICE_DATE, timezone_name="America/New_York",
+            catalog_index=_catalog_index(), rules=ClassificationRules(),
+            paid_order_ids={order["id"]},
+        )[0]
+    assert ticket().pizza_units == 1
+    pickup["metadata"] = {"pm_review_v1": "pending-claim"}
+    assert "CHECK REFUND" in ticket().note
+    assert ticket().pizza_units == 1
+    pickup["metadata"] = {"pm_removed_v1": '["line-plain"]'}
+    assert ticket().pizza_units == 0
+    assert "Customer removed items" in ticket().note
+    assert len(ticket().items) == 1 and ticket().items[0].category == "drink"
+    order["reference_id"] = "POS"
+    assert ticket().pizza_units == 1
+    order["reference_id"] = "PMOC-test"
+    pickup["metadata"]["pm_removed_v1"] = "bad"
+    assert ticket().pizza_units == 1
+
+
 def test_square_orders_are_filtered_by_pickup_date_and_keep_modifiers() -> None:
     orders = convert_square_orders(
         _raw_square_orders(),
