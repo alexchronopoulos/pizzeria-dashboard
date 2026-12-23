@@ -2084,15 +2084,18 @@ def _staged(order):
 
 
 def _advance(selected, order, target):
+    if selected != _now().date():
+        raise SquareAPIError("Square pickup updates are only available on today's service date.")
+    if (order.pickup_at.date() != selected or not order.square_order_id
+            or not order.fulfillment_uid or not order.location_id):
+        raise SquareAPIError("Cached pickup details are incomplete or stale. Run a full Square refresh.")
+    if order.is_paid is not True or not order.requires_preparation:
+        raise SquareAPIError("Payment is not confirmed. Refresh and check the payment in Square.")
     settings = SquareSettings.from_mapping(current_app.config)
-    if (selected != _now().date() or order.pickup_at.date() != selected
-            or not order.square_order_id or not order.fulfillment_uid
-            or not settings.location_id or order.location_id != settings.location_id
-            or order.is_paid is not True or not order.requires_preparation):
-        raise SquareAPIError("Check today's paid pickup and location in Square.")
     return SquareClient(settings).advance_pickup(
         order.square_order_id, reference_id=order.reference_id,
-        fulfillment_uid=order.fulfillment_uid, expected_at=order.pickup_at, target=target,
+        fulfillment_uid=order.fulfillment_uid, expected_at=order.pickup_at,
+        expected_location_id=order.location_id, target=target,
     )
 
 

@@ -197,8 +197,10 @@ Each pizza row also includes an eight-minute bake timer. Timer state is shared t
 
 Each editable order has one action row: **Mark Boxed**, **Mark Arrived**, **Mark Picked Up**, from left to right.
 
-**Optional staged Square pickups** (off by default): configure the matching
-`SQUARE_LOCATION_ID`, Orders read/write and Payments read access, then set
+**Optional staged Square pickups** (off by default): leave `SQUARE_LOCATION_ID`
+blank to auto-select the single active Square location, or set it explicitly
+to avoid a location lookup per action. Multiple active locations require an
+explicit ID. Configure Orders read/write and Payments read access, then set
 `SQUARE_PICKUP_STAGES_ENABLED=true` and restart. For today's paid PMOC online
 pickups only, this supersedes the default complete-on-box behavior below:
 
