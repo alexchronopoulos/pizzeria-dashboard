@@ -24,7 +24,7 @@
 {% macro render_order_actions(order, boxed_at, selected_date, marks) -%}
 <div class="order-action-row" role="group" aria-label="Order actions">
     {{ render_boxed_button(order, boxed_at, selected_date) }}
-    {{ render_pickup_buttons(marks) }}
+    {{ render_pickup_buttons(marks, config.SQUARE_PICKUP_STAGES_ENABLED and order.is_pmoc_order and not order.is_walk_in and not order.is_manual) }}
 </div>
 {%- endmacro %}
 

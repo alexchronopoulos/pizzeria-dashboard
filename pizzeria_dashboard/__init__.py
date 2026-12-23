@@ -150,6 +150,7 @@ def create_app(test_config: dict[str, object] | None = None) -> Flask:
         ORDER_PREP_BUFFER_MINUTES=_env_int("ORDER_PREP_BUFFER_MINUTES", 20),
         ORDER_SOURCE=os.getenv("ORDER_SOURCE", "auto"),
         AUTO_SEED_SAMPLE_DATA=_env_bool("AUTO_SEED_SAMPLE_DATA", True),
+        SQUARE_PICKUP_STAGES_ENABLED=_env_bool("SQUARE_PICKUP_STAGES_ENABLED", False),
         SQUARE_ACCESS_TOKEN=os.getenv("SQUARE_ACCESS_TOKEN", ""),
         SQUARE_LOCATION_ID=os.getenv("SQUARE_LOCATION_ID", ""),
         SQUARE_ENVIRONMENT=os.getenv("SQUARE_ENVIRONMENT", "production"),
