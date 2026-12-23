@@ -15,12 +15,13 @@
             const kind = button.dataset.pickupEvent;
             const mark = marks[kind];
             const token = mark?.recorded_at || "";
-            const blocked = !mark && kind === "arrived" && Boolean(marks.picked_up);
+            const final = button.dataset.squareFinal === "true";
+            const blocked = (final && Boolean(mark)) || (!mark && kind === "arrived" && Boolean(marks.picked_up));
             if (button.dataset.recordedAt === token && button.disabled === blocked) continue;
             button.dataset.recordedAt = token;
             button.setAttribute("aria-pressed", String(Boolean(mark)));
             button.disabled = blocked;
-            button.title = mark ? [mark.schedule, "Tap to undo this timestamp."].filter(Boolean).join(". ") : "";
+            button.title = mark ? [mark.schedule, final ? "Final in Square." : "Tap to undo this timestamp."].filter(Boolean).join(". ") : "";
             button.querySelector("[data-pickup-label]").textContent = mark ? button.dataset.doneLabel
                 : blocked ? button.dataset.missingLabel : button.dataset.actionLabel;
             const clock = button.querySelector("[data-pickup-clock]");
@@ -38,6 +39,8 @@
                 event.stopPropagation();
                 if (saving.has(orderId) || button.disabled) return;
                 const recorded = button.dataset.recordedAt;
+                if (button.dataset.squareFinal === "true" && (recorded ||
+                    !window.confirm("Has the customer collected this order? This completes it in Square and cannot be undone."))) return;
                 if (recorded && !window.confirm(`Undo “${button.dataset.doneLabel}” for this order?`)) return;
                 const disabledBefore = buttons.map((b) => b.disabled);
                 saving.add(orderId);

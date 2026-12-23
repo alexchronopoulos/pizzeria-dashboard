@@ -51,6 +51,90 @@ def tap(client, ticket, event, **extra):
     })
 
 
+@pytest.fixture
+def staged(counter, monkeypatch):
+    from threading import Event
+    from pizzeria_dashboard.square_api import SquareClient
+
+    client, path, clock = counter
+    client.application.config.update(SQUARE_ACCESS_TOKEN="test", SQUARE_LOCATION_ID="loc",
+                                     SQUARE_PICKUP_STAGES_ENABLED=True)
+    ticket = replace(order("O"), square_order_id="O", is_paid=True, reference_id="PMOC-"+"a"*32,
+                     square_version=1, location_id="loc", fulfillment_uid="uid",
+                     fulfillment_state="PROPOSED", square_order_state="OPEN")
+    replace_orders_for_date(path, DAY, (ticket,), source="square")
+    pickup = dict(uid="uid", type="PICKUP", state="PROPOSED", pickup_details={
+        "schedule_type": "SCHEDULED", "pickup_at": SLOT.astimezone(UTC).isoformat()})
+    total = {"amount": 2000, "currency": "USD"}
+    raw = dict(id="O", location_id="loc", state="OPEN", version=2, reference_id=ticket.reference_id,
+               fulfillments=[pickup], tenders=[{"payment_id": "pay"}], total_money=total)
+    payment = dict(id="pay", order_id="O", location_id="loc", status="COMPLETED", total_money=total)
+    result = SimpleNamespace(writes=[], started=Event(), payment=payment, pickup=pickup,
+                             order=raw, ticket=ticket, client=client, path=path)
+
+    def request(method, url, headers, body, timeout):
+        if url.endswith("/payments/pay"):
+            return {"payment": payment}
+        assert url.endswith("/orders/O")
+        if method == "PUT":
+            update = body["order"]
+            result.writes.append(update)
+            assert update["version"] == raw["version"]
+            raw["version"] += 1
+            raw["state"] = update.get("state", "OPEN")
+            pickup.update(update["fulfillments"][0])
+            result.started.set()
+        return {"order": raw}
+
+    monkeypatch.setattr("pizzeria_dashboard.dashboard.SquareClient",
+                        lambda settings: SquareClient(settings, requester=request))
+    return result
+
+
+def box(s):
+    return s.client.post("/order-ready", json={"service_date": DAY.isoformat(),
+                                               "order_id": "O", "boxed": True})
+
+
+def test_square_stages_follow_timer_box_collection(staged):
+    s = staged
+    assert 'data-square-final="true"' in s.client.get(f"/?date={DAY}").text
+    assert s.client.post("/pie-production-state", json={
+        "service_date": DAY.isoformat(), "pie_key": f"{DAY}|O|Plain Pie|0",
+        "timer_action": "start"}).status_code == 200
+    assert s.started.wait(3)
+    assert s.pickup["state"] == "RESERVED"
+    assert box(s).status_code == box(s).status_code == 200
+    assert s.order["state"] == "OPEN" and s.pickup["state"] == "PREPARED"
+    assert tap(s.client, s.ticket, "arrived").status_code == 200
+    assert len(s.writes) == 2
+    assert tap(s.client, s.ticket, "picked_up").status_code == 200
+    assert s.order["state"] == s.pickup["state"] == "COMPLETED"
+    assert tap(s.client, s.ticket, "picked_up").status_code == 200
+    assert len(s.writes) == 3
+    assert tap(s.client, s.ticket, "picked_up", undo_recorded_at=SLOT.isoformat()).status_code == 409
+
+
+@pytest.mark.parametrize("problem", ["moved", "decline", "refund", "wrong_location", "cancelled", "partial"])
+def test_square_stages_fail_closed(staged, problem):
+    s = staged
+    if problem == "moved":
+        s.pickup["pickup_details"]["pickup_at"] = (SLOT + timedelta(hours=1)).isoformat()
+    elif problem == "decline":
+        s.payment["status"] = "FAILED"
+    elif problem == "refund":
+        s.payment["refund_ids"] = ["refund"]
+    elif problem == "wrong_location":
+        s.order["location_id"] = "other"
+    elif problem == "cancelled":
+        s.pickup["state"] = "CANCELED"
+    else:
+        s.payment["total_money"] = {"amount": 1, "currency": "USD"}
+    assert box(s).status_code == 502
+    assert tap(s.client, s.ticket, "picked_up").status_code == 502
+    assert not s.writes and not load_pickup_marks(s.path, DAY)
+
+
 def card(html, order_id):
     return next(row for row in re.split(r'<div\s+class="order-row\b', html)[1:]
                 if f'data-order-id="{order_id}"' in row)
@@ -103,7 +187,7 @@ def test_marks_survive_refresh_and_history_is_read_only(counter):
     revision = load_board_content_revision(path, DAY)
     page = client.get(f"/?date={DAY}").get_data(as_text=True)
     assert page.count('data-pickup-event="arrived"') == page.count('data-pickup-event="picked_up"') == 2
-    assert 'src="/static/pickup-tracking.js?v=2"' in page
+    assert 'src="/static/pickup-tracking.js?v=3"' in page
     clock.now = SLOT - timedelta(minutes=8)
     arrived = tap(client, ticket, "arrived").get_json()["marks"]["arrived"]
     assert arrived["clock"] == "4:52 PM" and arrived["offset"] == "8 min early"

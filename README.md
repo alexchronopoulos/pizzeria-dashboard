@@ -197,6 +197,24 @@ Each pizza row also includes an eight-minute bake timer. Timer state is shared t
 
 Each editable order has one action row: **Mark Boxed**, **Mark Arrived**, **Mark Picked Up**, from left to right.
 
+**Optional staged Square pickups** (off by default): configure the matching
+`SQUARE_LOCATION_ID`, Orders read/write and Payments read access, then set
+`SQUARE_PICKUP_STAGES_ENABLED=true` and restart. For today's paid PMOC online
+pickups only, this supersedes the default complete-on-box behavior below:
+
+- Starting a pizza timer tries to advance PROPOSED to RESERVED in the background.
+  The timer still runs offline. Already reserved orders need no transition.
+- Mark Boxed sets PREPARED (ready) and leaves the order open. Mark Arrived is local.
+- Mark Picked Up completes the pickup and closes the order. Treat this as final.
+  Unboxing only changes the local label. Neither action retracts a Square update.
+- Verify a failed or uncertain change in Square and refresh the board before retrying.
+  The board picks up remote changes at the next sync. The dashboard never sends
+  messages or requires messaging credentials. Changes made in Square work independently.
+
+Pilot with a paid test pickup; verify both timestamps in Square and the slot
+release at collection. Disable the flag and restart to restore complete-on-box.
+Do not use complete-on-box while customer feedback after collection is enabled.
+
 Within each pickup slot, takeout comes before dine-in. In each group, confirmed
 first-time customers come first, then larger orders by whole-pie count. Equal
 pie counts are sorted by prep complexity: White, Pep & Pepp, Ezzo Pepperoni,

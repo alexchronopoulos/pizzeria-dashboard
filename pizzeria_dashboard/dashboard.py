@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import threading
 from collections import Counter
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
@@ -2077,6 +2078,52 @@ def live_production_state():
     return jsonify(_live_production_payload(selected_date))
 
 
+def _staged(order):
+    return (current_app.config["SQUARE_PICKUP_STAGES_ENABLED"] and order.is_pmoc_order
+            and not order.is_manual and not order.is_walk_in)
+
+
+def _advance(selected, order, target):
+    settings = SquareSettings.from_mapping(current_app.config)
+    if (selected != _now().date() or order.pickup_at.date() != selected
+            or not order.square_order_id or not order.fulfillment_uid
+            or not settings.location_id or order.location_id != settings.location_id
+            or order.is_paid is not True or not order.requires_preparation):
+        raise SquareAPIError("Check today's paid pickup and location in Square.")
+    return SquareClient(settings).advance_pickup(
+        order.square_order_id, reference_id=order.reference_id,
+        fulfillment_uid=order.fulfillment_uid, expected_at=order.pickup_at, target=target,
+    )
+
+
+_timer_slots = threading.BoundedSemaphore(3)
+
+
+def _start_square_prep(selected, pie_key):
+    """Best effort only: a Square outage must never hold up the oven timer."""
+    if selected != _now().date() or not _timer_slots.acquire(blocking=False):
+        return
+    app = current_app._get_current_object()
+
+    def advance():
+        try:
+            with app.app_context():
+                order = load_order_for_date(_database_path(), selected, pie_key.split("|", 2)[1])
+                if (order and _staged(order) and order.fulfillment_state == "PROPOSED"
+                        and pie_key in _production_pie_keys(selected, (order,))):
+                    _advance(selected, order, "RESERVED")
+        except Exception:
+            app.logger.warning("Could not confirm prep in Square. Local timer unchanged.")
+        finally:
+            _timer_slots.release()
+
+    try:
+        threading.Thread(target=advance, daemon=True).start()
+    except RuntimeError:
+        _timer_slots.release()
+        app.logger.warning("Could not start Square prep sync.")
+
+
 @blueprint.post("/pie-production-state")
 def update_shared_pie_state():
     payload = request.get_json(silent=True)
@@ -2116,6 +2163,8 @@ def update_shared_pie_state():
         )
     except ValueError as exc:
         return jsonify(ok=False, error=str(exc)), 400
+    if action == "start" and current_app.config["SQUARE_PICKUP_STAGES_ENABLED"]:
+        _start_square_prep(selected_date, pie_key)
     return jsonify(_live_production_payload(selected_date))
 
 
@@ -2155,6 +2204,13 @@ def update_order_pickup_event():
         return jsonify(ok=False, error="The order is not on the production board."), 404
     zone = ZoneInfo(current_app.config["SERVICE_TIMEZONE"])
     promised = next((w.pickup_at.replace(tzinfo=zone) for w in board.windows if w.orders), None)
+    if event == "picked_up" and _staged(order):
+        if undo:
+            return jsonify(ok=False, error="A Square pickup cannot be undone here."), 409
+        try:
+            _advance(selected, order, "COMPLETED")
+        except SquareError as exc:
+            return jsonify(ok=False, error=f"Check pickup in Square: {exc}"), 502
     try:
         marks = change_pickup_mark(
             path, selected, order_id, event, now=now, scheduled_at=promised,
@@ -2183,7 +2239,13 @@ def update_order_ready():
     square_updated = False
     square_already_completed = False
 
-    if boxed:
+    if boxed and _staged(order):
+        try:
+            _advance(selected_date, order, "PREPARED")
+            square_updated = True
+        except SquareError as exc:
+            return jsonify(ok=False, error=f"Check readiness in Square: {exc}"), 502
+    elif boxed:
         if order.is_paid is False or not order.requires_preparation:
             return jsonify(
                 ok=False,
@@ -2447,6 +2509,8 @@ def complete_square_order():
         return jsonify(ok=False, error="The cached order no longer exists."), 404
     if order.is_walk_in:
         return jsonify(ok=False, error="Walk-in orders are already completed in Square."), 400
+    if _staged(order):
+        return jsonify(ok=False, error="Use Mark Picked Up when the customer collects this order."), 409
     if order.released or order.fulfillment_state == "COMPLETED":
         return jsonify(ok=True, already_completed=True)
     if not order.square_order_id:

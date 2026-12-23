@@ -213,6 +213,64 @@ class SquareClient:
             raise SquareAPIError("Square did not return an order document.")
         return order
 
+    def advance_pickup(self, order_id, *, reference_id, fulfillment_uid, expected_at, target):
+        """Advance one paid online pickup. Never overwrite a reschedule or regress a state."""
+        stages = ("PROPOSED", "RESERVED", "PREPARED", "COMPLETED")
+        location = self.settings.location_id
+        current = self.retrieve_order(order_id)
+        try:
+            pickup, = current["fulfillments"]
+            details = pickup["pickup_details"]
+            state = pickup["state"]
+            if (not location or current["location_id"] != location or current["id"] != order_id
+                    or not reference_id.startswith("PMOC-") or current["reference_id"] != reference_id
+                    or not fulfillment_uid or pickup["uid"] != fulfillment_uid
+                    or pickup["type"] != "PICKUP" or details["schedule_type"] != "SCHEDULED"
+                    or datetime.fromisoformat(details["pickup_at"]) != expected_at
+                    or state not in stages or target not in stages[1:]
+                    or type(current["version"]) is not int
+                    or current.get("returns") or current.get("net_amount_due_money", {}).get("amount", 0)):
+                raise SquareAPIError("Pickup details changed. Refresh the board and verify in Square.")
+            if current["state"] == state == "COMPLETED" and target == "COMPLETED":
+                return current
+            if current["state"] != "OPEN":
+                raise SquareAPIError("This order is no longer open in Square.")
+            total = current["total_money"]
+            paid = 0
+            seen = set()
+            for tender in current["tenders"]:
+                pid = tender.get("payment_id") or tender["id"]
+                if not pid or pid in seen:
+                    raise SquareAPIError("Check the payment in Square.")
+                seen.add(pid)
+                payment = self.get_payment(pid)
+                amount = payment.get("total_money") or payment["amount_money"]
+                if (payment["id"] != pid or payment["order_id"] != order_id
+                        or payment["location_id"] != location or payment["status"] != "COMPLETED"
+                        or payment.get("refund_ids") or payment.get("refunded_money", {}).get("amount", 0)
+                        or amount["currency"] != "USD" or amount["amount"] <= 0):
+                    raise SquareAPIError("Check the payment in Square.")
+                paid += amount["amount"]
+            if total["currency"] != "USD" or not 0 < total["amount"] <= paid:
+                raise SquareAPIError("Order is not fully paid.")
+        except (ValueError, KeyError, TypeError, AttributeError) as exc:
+            raise SquareAPIError("Cannot verify this pickup. Refresh and check Square.") from exc
+
+        if stages.index(state) >= stages.index(target):
+            return current
+        update = {"version": current["version"],
+                  "fulfillments": [{"uid": fulfillment_uid, "state": target}]}
+        if target == "COMPLETED":
+            update["state"] = "COMPLETED"
+        response = self._request("PUT", f"/v2/orders/{quote(order_id, safe='')}",
+                                 {"idempotency_key": str(uuid4()), "order": update})
+        result = response.get("order") or {}
+        if (result.get("id") != order_id or result.get("state") != update.get("state", "OPEN")
+                or not any(f.get("uid") == fulfillment_uid and f.get("state") == target
+                           for f in result.get("fulfillments", []))):
+            raise SquareAPIError("Square did not confirm the change. Refresh before retrying.")
+        return result
+
     def complete_order(
         self,
         order_id: str,

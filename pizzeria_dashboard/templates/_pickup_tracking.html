@@ -16,14 +16,16 @@
 </svg>
 {%- endmacro %}
 
-{% macro render_pickup_buttons(marks) -%}
+{% macro render_pickup_buttons(marks, staged=false) -%}
     {% for kind, action, done, missing in pickup_events %}
     {% set mark = marks.get(kind) %}
-    {% set blocked = not mark and kind == 'arrived' and marks.get('picked_up') %}
+    {% set final = staged and kind == 'picked_up' %}
+    {% set blocked = (final and mark) or (not mark and kind == 'arrived' and marks.get('picked_up')) %}
     <button class="badge badge--order-action" type="button" draggable="false" data-pickup-event="{{ kind }}"
+        {% if final %}data-square-final="true"{% endif %}
         data-action-label="{{ action }}" data-done-label="{{ done }}" data-missing-label="{{ missing }}"
         data-recorded-at="{{ mark.recorded_at if mark else '' }}" aria-pressed="{{ 'true' if mark else 'false' }}"{% if blocked %} disabled{% endif %}
-        title="{{ (mark.schedule ~ '. ' if mark and mark.schedule else '') ~ ('Tap to undo this timestamp.' if mark else '') }}"
+        title="{{ (mark.schedule ~ '. ' if mark and mark.schedule else '') ~ ('Final in Square.' if final else ('Tap to undo this timestamp.' if mark else '')) }}"
     >
         <span data-pickup-label>{{ done if mark else (missing if blocked else action) }}</span>
         {{ order_action_icon(kind) }}
