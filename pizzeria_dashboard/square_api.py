@@ -213,16 +213,24 @@ class SquareClient:
             raise SquareAPIError("Square did not return an order document.")
         return order
 
-    def advance_pickup(self, order_id, *, reference_id, fulfillment_uid, expected_at, target):
+    def advance_pickup(self, order_id, *, reference_id, fulfillment_uid, expected_at,
+                       expected_location_id, target):
         """Advance one paid online pickup. Never overwrite a reschedule or regress a state."""
         stages = ("PROPOSED", "RESERVED", "PREPARED", "COMPLETED")
-        location = self.settings.location_id
+        # Match board sync's single-active-location fallback. Neither cached
+        # data nor the order being changed can choose the merchant location.
+        location = self.settings.location_id or self.resolve_location().get("id")
+        if not location or location != expected_location_id:
+            raise SquareAPIError(
+                "Pickup location does not match the dashboard. Check SQUARE_LOCATION_ID "
+                "and run a full Square refresh."
+            )
         current = self.retrieve_order(order_id)
         try:
             pickup, = current["fulfillments"]
             details = pickup["pickup_details"]
             state = pickup["state"]
-            if (not location or current["location_id"] != location or current["id"] != order_id
+            if (current["location_id"] != location or current["id"] != order_id
                     or not reference_id.startswith("PMOC-") or current["reference_id"] != reference_id
                     or not fulfillment_uid or pickup["uid"] != fulfillment_uid
                     or pickup["type"] != "PICKUP" or details["schedule_type"] != "SCHEDULED"

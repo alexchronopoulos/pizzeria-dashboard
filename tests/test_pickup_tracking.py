@@ -70,9 +70,16 @@ def staged(counter, monkeypatch):
                fulfillments=[pickup], tenders=[{"payment_id": "pay"}], total_money=total)
     payment = dict(id="pay", order_id="O", location_id="loc", status="COMPLETED", total_money=total)
     result = SimpleNamespace(writes=[], started=Event(), payment=payment, pickup=pickup,
-                             order=raw, ticket=ticket, client=client, path=path)
+                             order=raw, ticket=ticket, client=client, path=path, clock=clock,
+                             locations=[{"id": "loc", "status": "ACTIVE"},
+                                        {"id": "old", "status": "INACTIVE"}],
+                             location_reads=0)
 
     def request(method, url, headers, body, timeout):
+        if url.endswith("/v2/locations"):
+            assert method == "GET"
+            result.location_reads += 1
+            return {"locations": result.locations}
         if url.endswith("/payments/pay"):
             return {"payment": payment}
         assert url.endswith("/orders/O")
@@ -96,8 +103,10 @@ def box(s):
                                                "order_id": "O", "boxed": True})
 
 
-def test_square_stages_follow_timer_box_collection(staged):
+@pytest.mark.parametrize("configured", ["loc", ""])
+def test_square_stages_follow_timer_box_collection(staged, configured):
     s = staged
+    s.client.application.config["SQUARE_LOCATION_ID"] = configured
     assert 'data-square-final="true"' in s.client.get(f"/?date={DAY}").text
     assert s.client.post("/pie-production-state", json={
         "service_date": DAY.isoformat(), "pie_key": f"{DAY}|O|Plain Pie|0",
@@ -112,7 +121,40 @@ def test_square_stages_follow_timer_box_collection(staged):
     assert s.order["state"] == s.pickup["state"] == "COMPLETED"
     assert tap(s.client, s.ticket, "picked_up").status_code == 200
     assert len(s.writes) == 3
+    assert bool(s.location_reads) == (not configured)
     assert tap(s.client, s.ticket, "picked_up", undo_recorded_at=SLOT.isoformat()).status_code == 409
+
+
+@pytest.mark.parametrize("problem", ["inactive", "ambiguous", "different", "missing_id",
+                                    "stale_order", "wrong_payment"])
+def test_auto_location_never_guesses_or_crosses_locations(staged, problem):
+    s = staged
+    s.client.application.config["SQUARE_LOCATION_ID"] = ""
+    if problem == "inactive":
+        s.locations[0]["status"] = "INACTIVE"
+    elif problem == "ambiguous":
+        s.locations[1]["status"] = "ACTIVE"
+    elif problem == "different":
+        s.locations[0]["id"] = s.order["location_id"] = s.payment["location_id"] = "other"
+    elif problem == "missing_id":
+        del s.locations[0]["id"]
+    elif problem == "stale_order":
+        s.order["location_id"] = "other"
+    else:
+        s.payment["location_id"] = "other"
+    assert box(s).status_code == 502
+    assert tap(s.client, s.ticket, "picked_up").status_code == 502
+    assert s.location_reads == 2
+    assert not s.writes and not load_pickup_marks(s.path, DAY)
+
+
+def test_future_pickup_explains_date_before_location_lookup(staged):
+    s = staged
+    s.client.application.config["SQUARE_LOCATION_ID"] = ""
+    s.clock.now -= timedelta(days=1)
+    response = box(s)
+    assert "service date" in response.json["error"]
+    assert not s.location_reads and not s.writes
 
 
 @pytest.mark.parametrize("problem", ["moved", "decline", "refund", "wrong_location", "cancelled", "partial"])
